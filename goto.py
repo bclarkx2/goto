@@ -11,6 +11,10 @@ The basic workflow is as follows:
 
 All shortcuts are given relative to root dir.
 
+Use goto --delete <root> to remove a local root configuration, or
+goto --use-global --delete <root> for a global one. This never removes
+the directory the root points to. Switch away from the active root first.
+
 File structures
 
 config.json: contains overall settings, e.g. the current root dir
@@ -184,9 +188,14 @@ class Roots(object):
     def read(*dirpaths: str) -> "Roots":
         files = []
         for dirpath in dirpaths:
+            try:
+                filenames = os.listdir(dirpath)
+            except FileNotFoundError:
+                # --setup creates only the local roots directory.
+                continue
             files += [
                 path.join(dirpath, f)
-                for f in os.listdir(dirpath)
+                for f in filenames
                 if path.isfile(path.join(dirpath, f))
             ]
 
@@ -251,6 +260,10 @@ def get_parser(parser_type):
                        metavar=("ROOT"),
                        nargs=1)
 
+    group.add_argument("-d", "--delete",
+                       help="remove a root configuration, keeping its directory",
+                       metavar="ROOT")
+
     group.add_argument("--setup",
                        help="create default config files",
                        action="store_true")
@@ -259,7 +272,7 @@ def get_parser(parser_type):
                        help="complete cmd line")
 
     parser.add_argument("-g", "--use-global",
-                        help="create new roots in the GLOBAL dir",
+                        help="create or delete roots in the GLOBAL dir",
                         action="store_true")
 
     parser.add_argument("-t", "--temp-file",
@@ -281,6 +294,27 @@ def parameters_from_args(args, configs):
         shortcut = args.first
 
     return (root, shortcut)
+
+
+def delete_root(root, use_global, configs):
+    directory = GLOBAL_ROOTS_DIR if use_global else LOCAL_ROOTS_DIR
+    scope = "global" if use_global else "local"
+    roots = Roots.read(directory) if path.isdir(directory) else Roots({})
+    if root not in roots:
+        raise ValueError(f"No {scope} root named {root}")
+    if root == configs["current_root"]:
+        raise ValueError("Set a different current root before deleting this one")
+
+    for folder in (LOCAL_ROOTS_DIR, GLOBAL_ROOTS_DIR):
+        if path.isdir(folder):
+            configured = Roots.read(folder)
+            for name in configured.roots():
+                if root in configured[name].defaults:
+                    raise ValueError(f"Root {name} still uses {root} as a default")
+
+    # Use the file read from the roots directory, never a user-supplied path.
+    os.remove(roots.root_filepath(root))
+    print(f"Deleted {scope} root {root}")
 
 
 def set_current_root(new_root, roots, configs):
@@ -389,7 +423,10 @@ def find_applicable_complete_options(args, roots, configs):
         options = roots
         word_to_complete = ""
     elif len(cmd) > 1:
-        if cmd[1] in ['-s', '--set'] and len(cmd) < 4:
+        if cmd[1] in ['-d', '--delete'] and len(cmd) < 4:
+            options = roots
+            word_to_complete = complete_args.delete or ""
+        elif cmd[1] in ['-s', '--set'] and len(cmd) < 4:
             options = roots
             word_to_complete = complete_args.set if complete_args.set else ""
         elif cmd[1] in ['-o', '--open'] and len(cmd) < 4:
@@ -501,6 +538,14 @@ def main():
             print("Writing new root {}".format(root))
         else:
             print("ERROR! root {} already exists!".format(root))
+
+    # delete root mode
+    elif args.delete is not None:
+        try:
+            delete_root(args.delete, args.use_global, configs)
+        except (ValueError, OSError) as error:
+            parser.error(str(error))
+        return
 
     # complete mode
     elif args.complete:
